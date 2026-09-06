@@ -3,8 +3,11 @@ name = "accent-contact"
 # 0.2.0 renames both islands to the namespaced form (bug b170). A published
 # manifest is immutable, so the fix could not be an edit to 0.1.0: it ships as
 # a new version, which also makes it the worked example of the update path.
-version = "0.2.0"
-api_version = "0.1.0"
+# 0.3.0 is the same plugin rebuilt on plugin API 0.2.0 (the `json` value as
+# UTF-8 bytes); a host on that API refuses the 0.2.0 build, and this is the
+# version `accent plugin update accent-contact` fetches instead.
+version = "0.3.0"
+api_version = "0.2.0"
 description = "Contact form with CSRF protection and SMTP notification"
 requires_fs = false
 # Mail goes through the typed host-services capability; no outbound-HTTP
