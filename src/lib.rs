@@ -4,8 +4,8 @@
 //!
 //! - `content-hooks::on-render` injects a hidden CSRF token into every
 //!   `<form>` element of the rendered page.
-//! - `routes::handle` handles `POST /contact-submit`: validates the CSRF token
-//!   and form fields, then hands the message to the host's built-in SMTP
+//! - `routes::handle` handles `POST /contact-submit`: refuses a form that
+//!   another site sent, validates the CSRF token and form fields, then hands the message to the host's built-in SMTP
 //!   service through the typed `host-services::send-mail` capability.
 //!
 //! The typed WIT records (`content-input`, `request`/`response`, `mail`)
@@ -21,6 +21,7 @@ mod bindings;
 
 use bindings::accent::plugin::config;
 use bindings::accent::plugin::host_services::{self, HostError, Mail};
+use bindings::accent::plugin::logging::{self, LogLevel};
 use bindings::exports::accent::plugin::content_hooks::{ContentInput, Guest as ContentHooks};
 use bindings::exports::accent::plugin::routes::{Guest as Routes, Request, Response};
 
@@ -45,10 +46,40 @@ struct FormData {
 // CSRF token
 // ---------------------------------------------------------------------------
 
+/// The `csrf_secret` of the site. `None` when the config has none, has an
+/// empty one, or has a `${NAME}` whose variable is not in the environment.
+/// The host leaves such a placeholder in the value.
+fn usable_secret(configured: Option<String>) -> Option<String> {
+    configured.filter(|secret| {
+        let placeholder = secret
+            .split_once("${")
+            .is_some_and(|(_, rest)| rest.contains('}'));
+        !secret.trim().is_empty() && !placeholder
+    })
+}
+
+/// Log an error when the site has no `csrf_secret` of its own.
+fn report_missing_secret() {
+    if usable_secret(config::get("csrf_secret")).is_none() {
+        logging::log(
+            LogLevel::Error,
+            "the contact form has no `csrf_secret`, so its security token is the same on \
+             each site with no secret. Set `plugins.config.accent-contact.csrf_secret` to a \
+             random value",
+        );
+    }
+}
+
 /// Derive the per-site CSRF token from the `csrf_secret` config value (a
 /// deterministic FNV-style hash, matching the previous Extism behaviour).
+///
+/// The token is the same for each visitor, and it has no time in it: the
+/// server keeps a rendered page in its cache, and a page with an old token
+/// would refuse each form. [`from_another_site`] is the check that stops a
+/// form of another site.
 fn generate_csrf_token() -> String {
-    let secret = config::get("csrf_secret").unwrap_or_else(|| "accent-contact-default".into());
+    let secret = usable_secret(config::get("csrf_secret"))
+        .unwrap_or_else(|| "accent-contact-default".into());
     let mut hash: u64 = 0;
     for byte in secret.as_bytes() {
         hash = hash.wrapping_mul(31).wrapping_add(u64::from(*byte));
@@ -67,6 +98,73 @@ fn validate_csrf_token(token: &str) -> bool {
         result |= a ^ b;
     }
     result == 0
+}
+
+/// Whether a page of another site sent the request, by the headers that a
+/// browser sets and that a page cannot change.
+///
+/// `Sec-Fetch-Site` gives the answer on HTTPS and on localhost, also behind a
+/// proxy that changes `Host`. On plain HTTP, and from an older browser, there
+/// is only `Origin`, or else `Referer`. It must name the host of the request,
+/// or the public host that a proxy gives in `X-Forwarded-Host` or `Forwarded`.
+/// A request with none of these headers passes: a script sends it, or a
+/// browser that hides where the visitor comes from.
+// Bug b846
+fn from_another_site(headers: &[(String, String)]) -> bool {
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())
+    };
+    if let Some(site) = header("sec-fetch-site") {
+        return site != "same-origin" && site != "none";
+    }
+    let Some(source) = header("origin").or_else(|| header("referer")) else {
+        return false;
+    };
+    let Some(source) = authority_of(source) else {
+        return true;
+    };
+    // The first value of a list is the one of the outermost proxy.
+    let first = |name| header(name).and_then(|value| value.split(',').next());
+    !["host", "x-forwarded-host"]
+        .into_iter()
+        .filter_map(first)
+        .chain(first("forwarded").and_then(forwarded_host))
+        .any(|host| without_default_port(host.trim()) == source)
+}
+
+/// The host and the port of a URL or an origin. `None` for a value without a
+/// scheme, as `null`.
+fn authority_of(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest[..end].rsplit('@').next().unwrap_or_default();
+    (!authority.is_empty()).then(|| without_default_port(authority))
+}
+
+/// A host and port in lower case, without the default port of HTTP or HTTPS.
+/// A browser leaves that port out of `Origin`, and a proxy can write it.
+fn without_default_port(authority: &str) -> String {
+    let lower = authority.to_ascii_lowercase();
+    lower
+        .strip_suffix(":443")
+        .or_else(|| lower.strip_suffix(":80"))
+        .unwrap_or(&lower)
+        .to_string()
+}
+
+/// The `host` parameter of one element of a `Forwarded` header, without
+/// quotes.
+fn forwarded_host(element: &str) -> Option<&str> {
+    element.split(';').find_map(|pair| {
+        let (name, host) = pair.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("host")
+            .then(|| host.trim().trim_matches('"'))
+    })
 }
 
 /// Inject a hidden `_csrf` field after every opening `<form ...>` tag.
@@ -129,6 +227,17 @@ impl Routes for Component {
         if !validate_csrf_token(&form.csrf_token) {
             return Ok(redirect_error("csrf"));
         }
+        // The token comes first, so a request with no token writes no log.
+        if from_another_site(&req.headers) {
+            logging::log(
+                LogLevel::Warn,
+                "refused a contact form: the browser says that a page of another site sent \
+                 it. If it was your site, let the proxy send the public host in \
+                 `X-Forwarded-Host`",
+            );
+            return Ok(redirect_error("csrf"));
+        }
+        report_missing_secret();
         if form.name.trim().is_empty() {
             return Ok(redirect_error("name"));
         }
@@ -288,6 +397,93 @@ bindings::export!(Component with_types_in bindings);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether a request with `headers` comes from another site.
+    fn refused(headers: &[(&str, &str)]) -> bool {
+        let headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        from_another_site(&headers)
+    }
+
+    // Bug b846
+    #[test]
+    fn a_form_of_another_site_is_refused() {
+        let host = ("host", "example.com");
+        for site in ["cross-site", "same-site", "other"] {
+            assert!(refused(&[host, ("Sec-Fetch-Site", site)]), "{site}");
+        }
+        for origin in [
+            "https://evil.test",
+            "https://example.com.evil.test",
+            "https://example.com:8443",
+            "null",
+        ] {
+            assert!(refused(&[host, ("Origin", origin)]), "{origin}");
+        }
+        assert!(refused(&[host, ("referer", "https://evil.test/a")]));
+        // A list names the public host first.
+        assert!(refused(&[
+            host,
+            ("x-forwarded-host", "inner, evil.test"),
+            ("origin", "https://evil.test"),
+        ]));
+        // The value of `Origin` does not win over `Sec-Fetch-Site`.
+        assert!(refused(&[
+            host,
+            ("origin", "https://example.com"),
+            ("sec-fetch-site", "cross-site"),
+        ]));
+    }
+
+    // Bug b846
+    #[test]
+    fn a_form_of_the_site_is_accepted() {
+        assert!(!refused(&[("sec-fetch-site", "same-origin")]));
+        assert!(!refused(&[("sec-fetch-site", "none")]));
+        assert!(!refused(&[
+            ("host", "localhost:4400"),
+            ("origin", "http://localhost:4400"),
+        ]));
+        // A proxy in front of Accent changed `Host`.
+        assert!(!refused(&[
+            ("host", "127.0.0.1:4400"),
+            ("origin", "https://example.com"),
+            ("sec-fetch-site", "same-origin"),
+        ]));
+        assert!(!refused(&[
+            ("host", "127.0.0.1:4400"),
+            ("x-forwarded-host", "Example.com"),
+            ("origin", "https://example.com"),
+        ]));
+        // Plain HTTP: the proxies write a port, a list, or `Forwarded`.
+        for (name, value) in [
+            ("host", "example.com:80"),
+            ("x-forwarded-host", "example.com, inner:4400"),
+            ("forwarded", "for=1.2.3.4;host=\"example.com\", for=5.6.7.8"),
+        ] {
+            assert!(
+                !refused(&[(name, value), ("origin", "http://example.com")]),
+                "{name}: {value}"
+            );
+        }
+        assert!(!refused(&[
+            ("host", "example.com"),
+            ("referer", "http://example.com/contact?a=b"),
+        ]));
+        // A script sent it.
+        assert!(!refused(&[("host", "example.com")]));
+    }
+
+    // Bug b846
+    #[test]
+    fn a_secret_that_is_not_set_is_no_secret() {
+        for value in [None, Some(""), Some("  "), Some("${A}"), Some("x-${A}")] {
+            assert_eq!(usable_secret(value.map(String::from)), None, "{value:?}");
+        }
+        assert_eq!(usable_secret(Some("s3".into())).as_deref(), Some("s3"));
+    }
 
     #[test]
     fn url_decode_ascii_and_plus() {

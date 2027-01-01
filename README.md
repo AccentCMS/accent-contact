@@ -25,6 +25,24 @@ accent plugin install accent-contact
 Mail goes through the typed host-services capability, so the plugin needs no
 outbound-HTTP allowlist and opens no network connections of its own.
 
+## Configure
+
+Set a random `csrf_secret` for each site. Without it, the form still works, but
+the plugin logs an error, because the security token is then the same on each
+site that has no secret.
+
+```yaml
+plugins:
+  enabled: true
+  config:
+    accent-contact:
+      to_email: "you@example.com"
+      csrf_secret: "${CONTACT_CSRF_SECRET}"
+```
+
+The plugin refuses a form that another site sends. If a proxy changes the
+`Host` header, let it send the public host in `X-Forwarded-Host`.
+
 ## Building
 
 This is a WebAssembly Component-Model component. Plain `cargo build` will not

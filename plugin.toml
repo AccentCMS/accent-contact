@@ -6,7 +6,9 @@ name = "accent-contact"
 # 0.3.0 is the same plugin rebuilt on plugin API 0.2.0 (the `json` value as
 # UTF-8 bytes); a host on that API refuses the 0.2.0 build, and this is the
 # version `accent plugin update accent-contact` fetches instead.
-version = "0.3.0"
+# 0.4.0 refuses a form that another site sends, and logs an error when the
+# site has no `csrf_secret` (bug b846).
+version = "0.4.0"
 api_version = "0.2.0"
 description = "Contact form with CSRF protection and SMTP notification"
 requires_fs = false

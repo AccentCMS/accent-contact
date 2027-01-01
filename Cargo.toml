@@ -18,8 +18,8 @@
 name = "accent-contact"
 # Kept in step with `[plugin] version` in plugin.toml, which is what the
 # packaged manifest carries. b170's island rename shipped as 0.2.0; the
-# rebuild on plugin API 0.2.0 ships as 0.3.0.
-version = "0.3.0"
+# rebuild on plugin API 0.2.0 ships as 0.3.0, and the b846 fix as 0.4.0.
+version = "0.4.0"
 edition = "2021"
 description = "Contact form plugin for Accent CMS with CSRF and SMTP notification"
 publish = false
